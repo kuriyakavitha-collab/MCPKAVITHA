@@ -44,7 +44,9 @@ export class JiraService {
                 status: data.fields.status.name,
                 description: data.fields.description?.content
                     ? data.fields.description.content.map((p: any) => p.content?.map((inner: any) => inner.text).join('')).join('\n')
-                    : 'No description'
+                    : 'No description',
+                priority: data.fields.priority?.name || 'Medium',
+                assignee: data.fields.assignee?.displayName || 'Unassigned'
             };
         } catch (error: any) {
             console.error('Error fetching from Jira:', error.response?.data || error.message);

@@ -12,8 +12,19 @@ dotenv.config();
 const app = express();
 const port = 3002;
 
+const groqApiKey =
+    process.env.GROQ_API_KEY ||
+    process.env.GROK_API_KEY ||
+    process.env.ROK_API_KEY ||
+    '';
+
+const groqModel =
+    process.env.GROQ_MODEL ||
+    process.env.GROK_MODEL ||
+    'llama-3.3-70b-versatile';
+
 const openai = new OpenAI({
-    apiKey: process.env.ROK_API_KEY || process.env.GROK_API_KEY || '',
+    apiKey: groqApiKey,
     baseURL: "https://api.groq.com/openai/v1",
 });
 
@@ -31,6 +42,59 @@ const jiraConfig = {
 
 const jiraService = new JiraService(jiraConfig);
 
+function getJiraServiceFromPayload(payload: any) {
+    const dynamicConfig = {
+        apiKey: payload?.apiToken || payload?.apiKey || jiraConfig.apiKey,
+        username: payload?.jiraEmail || payload?.username || jiraConfig.username,
+        projectUrl: payload?.projectUrl || jiraConfig.projectUrl,
+        storyId: ''
+    };
+    return new JiraService(dynamicConfig);
+}
+
+app.post('/api/jira/context', async (req, res) => {
+    try {
+        const dynamicJiraService = getJiraServiceFromPayload(req.body);
+        const projectUrl = String(req.body?.projectUrl || jiraConfig.projectUrl || '');
+
+        // validate credentials first (gives fast feedback for wrong email/token)
+        const user = await dynamicJiraService.validateCredentials();
+
+        // project key extraction from URL (supports project URLs). If URL is just site URL, derive.
+        let projectKey = JiraService.extractProjectKeyFromUrl(projectUrl);
+        let projects: Array<{ key: string; name: string }> | undefined;
+
+        if (!projectKey) {
+            const all = await dynamicJiraService.listProjects(50);
+            if (all.length === 1) {
+                projectKey = all[0].key;
+            } else if (all.length > 1) {
+                projects = all.map(p => ({ key: p.key, name: p.name }));
+                // Keep the flow seamless: if URL doesn't contain a key, pick first accessible project.
+                projectKey = all[0].key;
+            } else {
+                const err: any = new Error('No Jira projects found for this account.');
+                err.status = 404;
+                throw err;
+            }
+        }
+
+        const stories = await dynamicJiraService.fetchUserStoriesWithLinkedTests(projectKey, 25);
+
+        res.json({
+            user,
+            projectKey,
+            stories,
+            projects,
+            message: projects && projects.length > 1
+                ? `Project key was not found in URL. Auto-selected ${projectKey}.`
+                : undefined
+        });
+    } catch (error: any) {
+        res.status(error?.status || 500).json({ error: error.message });
+    }
+});
+
 app.get('/api/story/:id', async (req, res) => {
     try {
         const id = req.params.id;
@@ -39,6 +103,83 @@ app.get('/api/story/:id', async (req, res) => {
         res.json(story);
     } catch (error: any) {
         console.error('Error fetching story:', error.message);
+        res.status(500).json({ error: error.message });
+    }
+});
+
+app.post('/api/story/:id', async (req, res) => {
+    try {
+        const id = req.params.id;
+        const dynamicJiraService = getJiraServiceFromPayload(req.body);
+        console.log(`Fetching story from dynamic Jira URL: ${id}`);
+        const story = await dynamicJiraService.fetchStoryById(id);
+        res.json(story);
+    } catch (error: any) {
+        console.error('Error fetching story from dynamic Jira URL:', error.message);
+        res.status(error?.status || 500).json({ error: error.message });
+    }
+});
+
+app.post('/api/jira/:id/generate-linked-scripts', async (req, res) => {
+    try {
+        const id = req.params.id;
+        const { summary, description, linkedTests } = req.body || {};
+        const tests = Array.isArray(linkedTests) ? linkedTests.slice(0, 10) : [];
+
+        if (!tests.length) {
+            return res.json({ cases: [] });
+        }
+
+        const generated: Array<{ id: string; script: string }> = [];
+
+        for (const t of tests) {
+            const tcId = String(t?.key || '');
+            const tcTitle = String(t?.summary || `Linked test for ${id}`);
+            const tcStatus = String(t?.status || 'Not Run');
+
+            const prompt = `You are a senior QA automation engineer.
+Generate a Playwright TypeScript test script for this Jira linked testcase.
+
+Story Key: ${id}
+Story Summary: ${summary || ''}
+Story Description: ${description || ''}
+
+Linked Test Case:
+- ID: ${tcId}
+- Title: ${tcTitle}
+- Status: ${tcStatus}
+
+Requirements:
+- Return ONLY a valid JSON object with:
+  - "id": string (same as testcase ID)
+  - "script": string (valid Playwright TypeScript with imports and one focused test)
+- Script must be specific to this testcase title, not generic.
+- Include clear assertion(s).`;
+
+            const completion = await openai.chat.completions.create({
+                model: groqModel,
+                response_format: { type: "json_object" },
+                messages: [
+                    { role: "system", content: "You output purely valid JSON objects." },
+                    { role: "user", content: prompt }
+                ],
+            });
+
+            const raw = completion.choices[0].message.content || '{}';
+            try {
+                const parsed = JSON.parse(raw);
+                generated.push({
+                    id: parsed.id || tcId,
+                    script: parsed.script || ''
+                });
+            } catch {
+                generated.push({ id: tcId, script: '' });
+            }
+        }
+
+        res.json({ cases: generated });
+    } catch (error: any) {
+        console.error('Error generating linked testcase scripts:', error.message);
         res.status(500).json({ error: error.message });
     }
 });
@@ -70,7 +211,7 @@ app.post('/api/generate-suite', async (req, res) => {
         `;
 
         const completion = await openai.chat.completions.create({
-            model: "llama-3.3-70b-versatile",
+            model: groqModel,
             response_format: { type: "json_object" },
             messages: [{ role: "system", content: "You output purely valid JSON objects." }, { role: "user", content: prompt }],
         });
@@ -90,6 +231,77 @@ app.post('/api/generate-suite', async (req, res) => {
     }
 });
 
+app.post('/api/jira/:id/generate-suite', async (req, res) => {
+    try {
+        const id = req.params.id;
+        const dynamicJiraService = getJiraServiceFromPayload(req.body);
+        console.log(`Fetch Jira + generate suite: ${id}`);
+
+        const story = await dynamicJiraService.fetchStoryById(id);
+
+        const prompt = `You are a Senior QA Architect. 
+Read the following Jira Story carefully:
+Key: ${story.key}
+Summary: ${story.summary}
+Description / AC: ${story.description}
+
+Generate EXACTLY 5 specific test cases (Positive, Negative, Edge, Performance, Security) based strictly on the unique business rules.
+
+You MUST return ONLY a valid JSON object with a single key "cases" which contains the array of 5 test objects.
+Each object in the array must have exactly these keys:
+- "id": string (e.g., "TC-${story.key}-01")
+- "title": string (very specific to the Jira AC)
+- "status": string (randomly choose "Passed", "Failed", or "Not Run")
+- "priority": string (High/Medium/Low)
+- "type": string ("Auto")
+- "environment": string ("QA")
+- "executedBy": string ("AI-Architect")
+- "date": string ("Today")
+- "script": string (valid Playwright Typescript including imports for allure-playwright and test. Use proper string escaping for \\n if needed)
+`;
+
+        const completion = await openai.chat.completions.create({
+            model: groqModel,
+            response_format: { type: "json_object" },
+            messages: [
+                { role: "system", content: "You output purely valid JSON objects." },
+                { role: "user", content: prompt }
+            ],
+        });
+
+        const rawContent = completion.choices[0].message.content || '{"cases":[]}';
+        let parsedCases: any;
+        try {
+            parsedCases = JSON.parse(rawContent);
+        } catch {
+            console.error("JSON Parse Error on AI output:", rawContent);
+            return res.status(500).json({ error: "Failed to parse AI output as JSON" });
+        }
+
+        const cases = parsedCases.cases || [];
+
+        // Optionally persist scripts to disk (same behavior as UI)
+        if (Array.isArray(cases) && cases.length > 0) {
+            const localAutomationTestsPath = path.resolve(__dirname, 'manual_tests', 'automation_scripts');
+            if (!fs.existsSync(localAutomationTestsPath)) {
+                fs.mkdirSync(localAutomationTestsPath, { recursive: true });
+            }
+            cases.forEach((tc: any) => {
+                if (tc?.script && tc?.id) {
+                    const safeName = String(tc.id).replace('TC-', '').toLowerCase();
+                    const filePath = path.join(localAutomationTestsPath, `${safeName}.spec.ts`);
+                    fs.writeFileSync(filePath, tc.script);
+                }
+            });
+        }
+
+        res.json({ story, cases });
+    } catch (error: any) {
+        console.error('Error generating suite from Jira:', error.message);
+        res.status(error?.status || 500).json({ error: error.message });
+    }
+});
+
 app.post('/api/generate-test', async (req, res) => {
     try {
         const { key, summary, description } = req.body;
@@ -105,7 +317,7 @@ app.post('/api/generate-test', async (req, res) => {
         Return ONLY the code without markdown backticks.`;
 
         const completion = await openai.chat.completions.create({
-            model: "llama-3.3-70b-versatile",
+            model: groqModel,
             messages: [{ role: "system", content: "You are a senior QA automation engineer."}, { role: "user", content: prompt }],
         });
 
@@ -166,6 +378,11 @@ app.post('/api/save-scripts', (req, res) => {
     } catch (error: any) {
         res.status(500).json({ error: error.message });
     }
+});
+
+// Force JSON for unknown API routes to avoid HTML parse errors in UI.
+app.use(/^\/api\//, (_req, res) => {
+    res.status(404).json({ error: 'API route not found' });
 });
 
 app.listen(port, () => {

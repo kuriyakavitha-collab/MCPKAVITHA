@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import './App.css'
 
 interface Story {
@@ -8,6 +8,22 @@ interface Story {
   description: string;
   assignee: string;
   priority: string;
+  linkedTests?: LinkedIssue[];
+}
+
+interface LinkedIssue {
+  key: string;
+  summary: string;
+  status: string;
+  issueType: string;
+}
+
+interface JiraStorySummary {
+  key: string;
+  summary: string;
+  status: string;
+  issueType: string;
+  linkedTests: LinkedIssue[];
 }
 
 interface ManualTC {
@@ -27,24 +43,18 @@ interface ManualTC {
 
 function App() {
   const [page, setPage] = useState<'connect' | 'dashboard' | 'details' | 'report'>('connect');
-  const [jiraEmail, setJiraEmail] = useState('kavitha.k@thinkpalm.com');
-  const [apiToken, setApiToken] = useState('••••••••••••');
-  const [projectUrl, setProjectUrl] = useState('https://fliptestmax.atlassian.net');
+  const [jiraEmail, setJiraEmail] = useState('');
+  const [apiToken, setApiToken] = useState('');
+  const [projectUrl, setProjectUrl] = useState('');
+  const [projectKey, setProjectKey] = useState<string | null>(null);
+  const [projectStories, setProjectStories] = useState<JiraStorySummary[]>([]);
+  const [contextLoading, setContextLoading] = useState(false);
   
   const [storyId, setStoryId] = useState('');
   const [story, setStory] = useState<Story | null>(null);
-  const [recentStories, setRecentStories] = useState<string[]>(['KAN-1', 'KAN-5']);
+  const [recentStories, setRecentStories] = useState<string[]>([]);
   
-  const [manualTCs, setManualTCs] = useState<ManualTC[]>([
-    { 
-      id: 'TC-1', title: 'Valid Card', status: 'Passed', priority: 'High', type: 'Auto', environment: 'QA', executedBy: 'Kavitha', date: 'Today',
-      script: `import { test, expect } from '@playwright/test';\n\ntest('TC-1: Valid Card', async ({ page }) => {\n  await page.goto('${projectUrl}');\n  await page.fill('#card', '4111...');\n  await page.click('#pay');\n  await expect(page.locator('.success')).toBeVisible();\n});`
-    },
-    { 
-      id: 'TC-2', title: 'Invalid CVV', status: 'Failed', priority: 'Major', type: 'Manual', environment: 'Staging', executedBy: 'Kavitha', date: 'Today', bugId: 'KAN-101',
-      script: `import { test, expect } from '@playwright/test';\n\ntest('TC-2: Invalid CVV', async ({ page }) => {\n  await page.goto('${projectUrl}');\n  await page.fill('#cvv', '00');\n  await expect(page.locator('.error')).toHaveText('Invalid CVV');\n});`
-    }
-  ]);
+  const [manualTCs, setManualTCs] = useState<ManualTC[]>([]);
 
   const [isCreatingTC, setIsCreatingTC] = useState(false);
   const [editingTC, setEditingTC] = useState<ManualTC | null>(null);
@@ -55,24 +65,74 @@ function App() {
   const [error, setError] = useState<string | null>(null);
   const [generatedCode, setGeneratedCode] = useState<string | null>(null);
 
+  const jiraPayload = useMemo(
+    () => ({
+      jiraEmail,
+      apiToken,
+      projectUrl
+    }),
+    [jiraEmail, apiToken, projectUrl]
+  );
+
+  useEffect(() => {
+    if (!jiraEmail.trim() || !apiToken.trim() || !projectUrl.trim()) return;
+
+    setContextLoading(true);
+    setError(null);
+
+    const t = setTimeout(async () => {
+      try {
+        const res = await fetch('http://localhost:3002/api/jira/context', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(jiraPayload)
+        });
+
+        const raw = await res.text();
+        let data: any;
+        try {
+          data = JSON.parse(raw);
+        } catch {
+          throw new Error(`Backend did not return JSON (${res.status}). Body starts with: ${raw.slice(0, 80)}`);
+        }
+        if (!res.ok || data.error) throw new Error(data.error || `Failed to load Jira context (${res.status})`);
+
+        setProjectKey(data.projectKey || null);
+        const stories = Array.isArray(data.stories) ? (data.stories as JiraStorySummary[]) : [];
+        setProjectStories(stories);
+
+        const keys = stories.map(s => s.key).filter(Boolean);
+        if (keys.length) setRecentStories(keys.slice(0, 10));
+      } catch (e: any) {
+        setProjectKey(null);
+        setProjectStories([]);
+        setError(e?.message || 'Failed to load Jira context');
+      } finally {
+        setContextLoading(false);
+      }
+    }, 600); // debounce while typing
+
+    return () => clearTimeout(t);
+  }, [jiraEmail, apiToken, projectUrl, jiraPayload]);
+
   const handleCreateTest = async () => {
     if (!story) return;
     setLoading(true);
     try {
-      const response = await fetch('http://localhost:3002/api/generate-suite', {
+      // Fetch the latest story from Jira again and generate with Groq
+      const response = await fetch(`http://localhost:3002/api/jira/${story.key}/generate-suite`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ key: story.key, summary: story.summary, description: story.description, projectUrl })
+        body: JSON.stringify(jiraPayload)
       });
-      const data = await response.json();
-      if (data.error) throw new Error(data.error);
-
-      // Persist technically to files
-      await fetch('http://localhost:3002/api/save-scripts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ storyKey: story.key, cases: data.cases })
-      });
+      const raw = await response.text();
+      let data: any;
+      try {
+        data = JSON.parse(raw);
+      } catch {
+        throw new Error(`Backend did not return JSON (${response.status}). Body starts with: ${raw.slice(0, 80)}`);
+      }
+      if (!response.ok || data.error) throw new Error(data.error || `Failed to generate suite (${response.status})`);
 
       setManualTCs(data.cases);
       setPage('details');
@@ -96,54 +156,70 @@ function App() {
     if (!id) return;
     setLoading(true);
     try {
-      const response = await fetch(`http://localhost:3002/api/story/${id}`);
-      const data = await response.json();
-      setStory({ ...data, assignee: 'Just a dummyname' });
-      
-      // Helper to generate realistic varied statuses per fetch
-      const randomStatus = (bias: number) => {
-        const rand = Math.random();
-        if (rand < bias) return 'Passed';
-        if (rand < bias + 0.25) return 'Failed';
-        return 'Not Run';
-      };
-
-      // AUTO-GENERATE 5 UNIQUE cases with Allure annotations
-      const storyCases: ManualTC[] = [
-        { 
-          id: `TC-${data.key}-01`, title: `[Positive] Verify ${data.summary} workflow`, status: randomStatus(0.7), priority: 'High', type: 'Auto', environment: 'QA', executedBy: 'AI-Gen', date: 'Today',
-          script: `import { test, expect } from '@playwright/test';\nimport { allure } from 'allure-playwright';\n\ntest('${data.key}: ${data.summary}', async ({ page }) => {\n  allure.title('[Positive] ${data.summary}');\n  allure.description('Verify story ${data.key} flow');\n  allure.severity('critical');\n\n  await page.goto('${projectUrl}');\n  await expect(page).toHaveURL(/.*dashboard/);\n});`
-        },
-        { 
-          id: `TC-${data.key}-02`, title: `[Negative] Block invalid credentials for ${data.key}`, status: randomStatus(0.6), priority: 'Major', type: 'Manual', environment: 'QA', executedBy: 'AI-Gen', date: 'Today',
-          script: `import { test, expect } from '@playwright/test';\nimport { allure } from 'allure-playwright';\n\ntest('${data.key}: Invalid Auth', async ({ page }) => {\n  allure.title('[Negative] ${data.summary}');\n  allure.severity('normal');\n\n  await page.goto('${projectUrl}');\n  await page.locator('#id').fill('wrong');\n  await expect(page.locator('.error')).toBeVisible();\n});`
-        },
-        { 
-          id: `TC-${data.key}-03`, title: `[Edge] Handle concurrent attempts for ${data.key}`, status: randomStatus(0.5), priority: 'Medium', type: 'Auto', environment: 'Staging', executedBy: 'AI-Gen', date: 'Today',
-          script: `import { test, expect } from '@playwright/test';\nimport { allure } from 'allure-playwright';\n\ntest('${data.key}: Concurrency', async ({ page }) => {\n  allure.severity('minor');\n  await page.goto('${projectUrl}');\n  await Promise.all([page.click('#btn'), page.click('#btn')]);\n});`
-        },
-        { 
-          id: `TC-${data.key}-04`, title: `[Performance] Measure latency during ${data.key}`, status: randomStatus(0.8), priority: 'Low', type: 'Auto', environment: 'Prod', executedBy: 'AI-Gen', date: 'Today',
-          script: `import { test, expect } from '@playwright/test';\nimport { allure } from 'allure-playwright';\n\ntest('${data.key}: Performance', async ({ page }) => {\n  allure.severity('trivial');\n  const start = Date.now();\n  await page.goto('${projectUrl}');\n  expect(Date.now() - start).toBeLessThan(3000);\n});`
-        },
-        { 
-          id: `TC-${data.key}-05`, title: `[Security] Unauthorized API call for ${data.key}`, status: randomStatus(0.9), priority: 'High', type: 'Auto', environment: 'QA', executedBy: 'AI-Gen', date: 'Today',
-          script: `import { test, expect } from '@playwright/test';\nimport { allure } from 'allure-playwright';\n\ntest('${data.key}: Security', async ({ page, request }) => {\n  allure.severity('blocker');\n  const res = await request.get('${projectUrl}/api/v1/secure');\n  expect(res.status()).toBe(403);\n});`
-        }
-      ];
-      setManualTCs(storyCases);
-
-      // Physically save these new scripts to the workspace folder
-      await fetch('http://localhost:3002/api/save-scripts', {
+      const response = await fetch(`http://localhost:3002/api/story/${id}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ storyKey: data.key, cases: storyCases })
+        body: JSON.stringify(jiraPayload)
       });
+      const raw = await response.text();
+      let data: any;
+      try {
+        data = JSON.parse(raw);
+      } catch {
+        throw new Error(`Backend did not return JSON (${response.status}). Body starts with: ${raw.slice(0, 80)}`);
+      }
+      if (!response.ok || data.error) throw new Error(data.error || `Failed to fetch story ${id} (${response.status})`);
+      setStory(data);
+      const linkedCases: ManualTC[] = (data.linkedTests || []).map((t: LinkedIssue, idx: number) => ({
+        id: t.key || `TC-${id}-${idx + 1}`,
+        title: t.summary || `${t.issueType} linked to ${id}`,
+        status: 'Not Run',
+        priority: 'Medium',
+        type: 'Manual',
+        environment: 'QA',
+        executedBy: 'Jira-Link',
+        date: 'Today',
+        bugId: undefined,
+        script: ''
+      }));
+      setManualTCs(linkedCases);
+
+      // Auto-generate unique script per linked Jira testcase
+      if (linkedCases.length > 0) {
+        const scriptResponse = await fetch(`http://localhost:3002/api/jira/${id}/generate-linked-scripts`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ...jiraPayload,
+            summary: data.summary,
+            description: data.description,
+            linkedTests: data.linkedTests
+          })
+        });
+        const rawScripts = await scriptResponse.text();
+        let scriptData: any;
+        try {
+          scriptData = JSON.parse(rawScripts);
+        } catch {
+          throw new Error(`Script generation did not return JSON (${scriptResponse.status}). Body starts with: ${rawScripts.slice(0, 80)}`);
+        }
+        if (!scriptResponse.ok || scriptData.error) throw new Error(scriptData.error || `Failed to generate linked scripts (${scriptResponse.status})`);
+
+        const scriptMap = new Map<string, string>(
+          (scriptData.cases || []).map((c: any) => [String(c.id), String(c.script || '')])
+        );
+        setManualTCs(linkedCases.map(tc => ({
+          ...tc,
+          script: scriptMap.get(tc.id) || tc.script || ''
+        })));
+      }
 
       if (!recentStories.includes(id)) setRecentStories([id, ...recentStories]);
       setPage('details');
     } catch (err: any) {
-      setError(err.message);
+      const message = err?.message || 'Failed to fetch Jira story';
+      setError(message);
+      alert(`Fetch Story failed: ${message}`);
     } finally {
       setLoading(false);
     }
@@ -158,20 +234,67 @@ function App() {
           <div className="form-group"><label>Email</label><input type="text" value={jiraEmail} onChange={e => setJiraEmail(e.target.value)} /></div>
           <div className="form-group"><label>API Token</label><input type="password" value={apiToken} onChange={e => setApiToken(e.target.value)} /></div>
           <div className="form-group"><label>Project URL</label><input type="text" value={projectUrl} onChange={e => setProjectUrl(e.target.value)} /></div>
+          <p className="subtitle" style={{ marginTop: '0.35rem', fontSize: '0.85rem' }}>
+            {contextLoading
+              ? 'Validating Jira credentials and loading stories...'
+              : projectKey
+              ? `Connected project: ${projectKey} | Stories: ${projectStories.length}`
+              : 'Enter valid Jira Email, API Token, and Project URL.'}
+          </p>
+          {error && <p style={{ color: '#f87171', marginTop: '0.25rem' }}>{error}</p>}
           <button className="btn-primary" onClick={handleConnect} disabled={loading}>{loading ? 'Connecting...' : '🔗 Connect to Jira'}</button>
         </div>
       )}
 
       {page === 'dashboard' && (
         <div className="glass-card dashboard-card">
-          <h1>Welcome Kavitha 👋</h1>
-          <p className="subtitle">Connected to: fliptestmax.atlassian.net</p>
+          <h1>Welcome {jiraEmail ? jiraEmail.split('@')[0] : 'User'} 👋</h1>
+          <p className="subtitle">Connected to: {projectUrl}</p>
+          <p className="subtitle" style={{ marginTop: '0.25rem', opacity: 0.9 }}>
+            Project: {projectKey ? projectKey : contextLoading ? 'Detecting…' : '—'}
+          </p>
+          {error && <p style={{ color: '#f87171', marginTop: '0.25rem' }}>{error}</p>}
           <div className="divider"></div>
           <div className="input-column">
             <input type="text" placeholder="Enter Story ID" value={storyId} onChange={e => setStoryId(e.target.value)} />
             <div className="action-row" style={{ marginTop: 0 }}>
               <button className="btn-secondary-full" onClick={() => setPage('connect')}>← Back</button>
               <button className="btn-icon" onClick={() => fetchStory()}>🔍 Fetch Story</button>
+            </div>
+          </div>
+          <div className="recent-section">
+            <h4>Live User Stories{contextLoading ? ' (loading…)': ''}:</h4>
+            <div className="recent-tags">
+              {projectStories.slice(0, 12).map(s => (
+                <span
+                  key={s.key}
+                  className="tag"
+                  onClick={() => fetchStory(s.key)}
+                  title={`${s.summary}${s.linkedTests?.length ? ` | Linked tests: ${s.linkedTests.length}` : ''}`}
+                >
+                  {s.key}
+                </span>
+              ))}
+              {!contextLoading && projectStories.length === 0 && !error && (
+                <span style={{ color: '#94a3b8', fontSize: '0.85rem' }}>
+                  No user stories found for this project.
+                </span>
+              )}
+            </div>
+          </div>
+          <div className="recent-section">
+            <h4>Linked Test Cases (live):</h4>
+            <div className="recent-tags">
+              {projectStories.flatMap(s => s.linkedTests || []).slice(0, 12).map(t => (
+                <span key={t.key} className="tag" title={`${t.issueType} | ${t.status}`}>
+                  {t.key}
+                </span>
+              ))}
+              {!contextLoading && projectStories.flatMap(s => s.linkedTests || []).length === 0 && !error && (
+                <span style={{ color: '#94a3b8', fontSize: '0.85rem' }}>
+                  No linked test cases found in current stories.
+                </span>
+              )}
             </div>
           </div>
           <div className="recent-section">
@@ -355,7 +478,9 @@ function App() {
              <div className="allure-widget" style={{ background: 'rgba(255,255,255,0.03)', padding: '1.5rem', borderRadius: '15px', border: '1px solid rgba(255,255,255,0.05)' }}>
                 <h5 style={{ color: '#94a3b8', fontSize: '0.7rem', textTransform: 'uppercase', letterSpacing: '1px' }}>Total Tests / Pass Rate</h5>
                 <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', marginTop: '1rem' }}>
-                   <div style={{ fontSize: '3.5rem', fontWeight: 'bold', color: '#10b981' }}>{Math.round((manualTCs.filter(t => t.status === 'Passed').length / manualTCs.length) * 100)}%</div>
+                   <div style={{ fontSize: '3.5rem', fontWeight: 'bold', color: '#10b981' }}>
+                     {manualTCs.length ? Math.round((manualTCs.filter(t => t.status === 'Passed').length / manualTCs.length) * 100) : 0}%
+                   </div>
                    <div style={{ color: '#64748b', fontSize: '0.9rem' }}>{manualTCs.filter(t => t.status === 'Passed').length} of {manualTCs.length} tests passed</div>
                 </div>
              </div>
